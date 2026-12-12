@@ -19,7 +19,7 @@ Checkpoints let you:
 {% tabs %}
 {% tab label="VSCode" %}
 
-Checkpoints (called **snapshots** in the new extension) are configured via the `snapshot` key in your config file (`kilo.jsonc` or `~/.config/kilo/kilo.jsonc`):
+Checkpoints (called **snapshots** in the new extension) are enabled by default. They are configured via the `snapshot` key in your config file (`kilo.jsonc` or `~/.config/kilo/kilo.jsonc`):
 
 ```json
 {
@@ -30,8 +30,12 @@ Checkpoints (called **snapshots** in the new extension) are configured via the `
 You can also toggle this in Settings:
 
 1. Open Settings by clicking the gear icon {% codicon name="gear" /%}
-2. Go to the `Checkpoints` tab
-3. Toggle the snapshot setting
+2. Go to the **Checkpoints** tab
+3. Toggle the snapshot setting on or off
+
+{% callout type="info" %}
+Unlike the legacy extension which used a separate shadow Git repository, the new extension uses a dedicated snapshot Git repository stored outside your project. Your project's `.git` history is never modified by the snapshot system.
+{% /callout %}
 
 {% /tab %}
 {% tab label="CLI" %}
@@ -47,67 +51,121 @@ Checkpoints are controlled by the `snapshot` boolean in your `kilo.jsonc` config
 When enabled, the system automatically captures snapshots at each step of a task.
 
 {% /tab %}
-{% tab label="VSCode (Legacy)" %}
-
-Access checkpoint settings in Kilo Code settings under the "Checkpoints" section:
-
-1. Open Settings by clicking the gear icon {% codicon name="gear" /%} → Checkpoints
-2. Check or uncheck the "Enable automatic checkpoints" checkbox
-
-   {% image src="/docs/img/checkpoints/checkpoints.png" alt="Checkpoint settings in Kilo Code configuration" width="500" /%}
-
-{% /tab %}
 {% /tabs %}
+
+## Automatic Session Cleanup
+
+Session history grows over time, and a long list of old sessions gets hard to navigate. **Auto-Cleanup** removes old sessions on a schedule so you do not have to delete history by hand. It is off by default.
+
+Cleanup is a machine-wide policy, owned by the Kilo backend. When enabled, it applies to **all projects and every Kilo client on this machine** (the VS Code extension, the CLI, and JetBrains), not just the window where you turned it on.
+
+### Enabling Auto-Cleanup
+
+1. Open Settings by clicking the gear icon {% codicon name="gear" /%}
+2. Go to the **Checkpoints** tab
+3. Toggle **Enable automatic session cleanup** on
+4. Set **Keep sessions for (days)**, the time session history is kept before cleanup deletes it (default 30 days)
+5. Click **Save** if you made changes
+
+The policy lives in `kilo.json` under the `retention` key, so it applies no matter which client you use next. Archived sessions age out on the same clock as everything else.
+
+Once enabled, the VS Code extension triggers cleanup about once a day while it is running. You can also run it immediately with the **Run Cleanup Now** button, which asks for confirmation first because deletion is permanent. A spinner and live status show the scanning or deleting phase and the number of sessions processed out of the total. During deletion, the status also shows deleted and failed counts. Reopening Settings shows the current progress. After each run, the **Last cleanup** line shows how many sessions were deleted, how many were skipped, and whether anything failed.
+
+A long pass can be halted with the **Stop cleanup** button while it runs. Stopping keeps what the pass already deleted and skips the rest; the **Last cleanup** line marks an interrupted run. After a pass frees a large share of the session database, Kilo also reclaims the disk space, so the storage file shrinks instead of keeping its old size.
+
+### What Is Protected
+
+- **Active sessions**: Cleanup skips sessions reported as busy by the current backend and sessions with message or part writes in the last hour, including writes from another window or terminal. Merely keeping an idle session open does not protect it.
+- **Sessions with a recent fork**: Deleting a session also deletes sessions forked from it, so an old session with a recent fork stays until the fork ages out too.
+- **Sub-agents of a chat in use**: A chat and its sub-agents are kept or deleted together, so returning to an older chat keeps its earlier sub-agents.
+
+{% callout type="warning" %}
+Deleted sessions are gone permanently, including their conversation history, across every project on this machine. Make sure the retention window fits how you work before enabling it.
+{% /callout %}
+
+### Snapshots and Cleanup
+
+Session cleanup does not delete checkpoint data directly. Snapshot storage has a separate hourly garbage-collection pass that prunes old snapshot references and unreachable objects using a 7-day age threshold. This runs while the project's snapshot service is active, so inactive projects can retain snapshot data longer. Session deletion does not trigger that cleanup (see [Storage and Cleanup](#storage-and-cleanup)).
 
 ## How Checkpoints Work
 
-{% tabs %}
-{% tab label="VSCode" %}
+The new extension uses **git-based snapshots** to track your workspace state. A dedicated Git repository (with a detached work tree pointing at your project) is created outside your project directory to store snapshot data — your project's own `.git` history is never touched.
 
-The new extension uses **git-based snapshots** of your working directory. Snapshots are taken before and after agent edits. They integrate with your existing Git repository — no separate shadow repository is created.
+Snapshots are captured automatically at the boundaries of each model call within an agent turn:
 
-**Reverting changes:**
+1. **Before** the model starts generating (step start)
+2. **After** the model finishes and its tool calls have been executed (step finish)
 
-You can revert any message's changes from the chat. A **Revert Banner** appears at the top of the chat when the session is in a reverted state, making it clear that you are viewing an earlier state. Use the banner to unrevert and return to the latest state.
+A single user message can produce **multiple steps**. For example, if the agent edits a file, runs a command, sees the output, and then edits another file, each model call in that sequence gets its own snapshot pair. The system records which files changed in each step.
 
-{% /tab %}
-{% tab label="VSCode (Legacy)" %}
+However, while snapshots are taken at each step boundary, **the revert UI operates at the user message level**. You can only revert to the point just before a user message was sent — you cannot revert to an intermediate step within a single agent response.
 
-{% callout type="info" title="Important Notes" %}
-
-- **Checkpoints are enabled by default.**
-- **Git must be installed** for checkpoints to function - [see installation instructions](#git-installation)
-- The working directory must be a Git repository for checkpoints to work
-- No GitHub account or repository is required
-- No Git personal information configuration is needed
-- The shadow Git repository operates independently from your project's existing Git configuration
-
+{% callout type="warning" %}
+Revert granularity is **per user message**, not per individual step or file edit. If the agent makes changes across multiple steps within a single response, reverting will undo all of those changes at once.
 {% /callout %}
 
-Kilo Code captures snapshots of your project's state using a shadow Git repository, separate from your main version control system. These snapshots, called checkpoints, automatically record changes throughout your AI-assisted workflow—whenever tasks begin, files change, or commands run.
-
-Checkpoints are stored as Git commits in the shadow repository, capturing:
-
-- File content changes
-- New files added
-- Deleted files
-- Renamed files
-- Binary file changes
-
-{% /tab %}
-{% /tabs %}
+{% callout type="info" %}
+Snapshots respect your `.gitignore` rules. Files ignored by Git (such as `node_modules/`, `dist/`, or `.env`) are excluded from snapshots.
+{% /callout %}
 
 ## Working with Checkpoints
 
 {% tabs %}
 {% tab label="VSCode" %}
 
-Checkpoints are integrated directly into your workflow through the chat interface. Each message that caused file changes shows a diff summary. You can:
+Checkpoints are integrated directly into your chat interface. Each agent turn that modified files shows a collapsible diff summary listing the changed files with addition/deletion counts.
 
-- Click the diff badge on a message to open the **Diff Viewer** and review what changed
-- Click **Revert** on any message to restore the workspace to its state before that message
+### Viewing Changes
 
-A **Revert Banner** is shown at the top of the chat whenever you are in a reverted state, with an option to return to the current state.
+Click the diff summary on any agent turn to expand it and see which files were modified. Click an individual file to open a side-by-side diff in the VS Code editor.
+
+### Reverting with "Revert to here"
+
+Every user message in the chat that has a corresponding agent response shows a **Revert to here** button (a left-arrow icon) when you hover over it:
+
+{% image src="/docs/img/checkpoints/revert-to-here-button.png" alt="Revert to here button shown on hover over a user message" width="350" /%}
+
+The revert button appears on **user messages only** — these are the revert points in the conversation. You revert to the state your workspace was in just before a given user message was sent. There is no way to revert to a point partway through an agent response.
+
+Clicking **Revert to here** does two things:
+
+1. **Restores your workspace files** to the state they were in just before that message was sent
+2. **Hides all subsequent messages** in the chat so you see the conversation as it was at that point
+
+The button is only active when the agent is idle. While the agent is running, the button is disabled to prevent reverting mid-operation.
+
+{% callout type="note" %}
+Workspace restoration requires snapshots. If snapshots are disabled or the reverted range has no stored checkpoint, only the conversation is rewound — the agent's file changes remain on disk, and the revert banner warns you (see below).
+{% /callout %}
+
+### The Revert Banner
+
+After reverting, a **Revert Banner** appears at the bottom of the chat. The banner shows:
+
+- The number of messages that were reverted (e.g. "1 message reverted" or "3 messages reverted")
+- A per-file breakdown of the changes that were undone, with addition/deletion counts
+- A hint: "Send a new message to make this permanent"
+
+The banner provides two actions:
+
+- **Redo** — Steps forward one message at a time, re-applying changes from the next reverted message
+- **Redo All** — Restores the workspace to the latest state and un-hides all messages (only shown when more than one message is reverted)
+
+If a revert could not restore your workspace files, the banner warns you that only the conversation was rewound:
+
+- **Snapshots disabled** — the banner explains that file changes were not restored because snapshots are disabled, and offers an **Enable snapshots** button that opens **Settings → Checkpoints**.
+- **No checkpoint available** — the banner explains that no file checkpoint was available, so workspace changes remain on disk (for example, when reverting a range that predates checkpoints).
+
+### Making a Revert Permanent
+
+While in a reverted state, you have two choices:
+
+- **Redo / Redo All** to return to where you were
+- **Send a new message** to branch off from the reverted point. When you send a new message while reverted, the reverted messages are permanently deleted from the session and the agent continues from the restored state. This is how you "undo" the agent's work and try a different approach.
+
+{% callout type="tip" %}
+Reverting is non-destructive until you send a new message. You can freely revert and redo to compare different states of your code without losing anything.
+{% /callout %}
 
 {% /tab %}
 {% tab label="CLI" %}
@@ -121,54 +179,6 @@ Checkpoints are captured automatically at each step of a task. In the CLI termin
 - **Per-file revert**: Selectively undo changes to specific files while keeping others
 
 {% /tab %}
-{% tab label="VSCode (Legacy)" %}
-
-Checkpoints are integrated directly into your workflow through the chat interface.
-
-Checkpoints appear directly in your chat history in two forms:
-
-- **Initial checkpoint** marks your starting project state
-  {% image src="/docs/img/checkpoints/checkpoints-1.png" alt="Initial checkpoint indicator in chat" width="500" /%}
-
-- **Regular checkpoints** appear after file modifications or command execution
-  {% image src="/docs/img/checkpoints/checkpoints-2.png" alt="Regular checkpoint indicator in chat" width="500" /%}
-
-Each checkpoint provides two primary functions:
-
-### Viewing Differences
-
-To compare your current workspace with a previous checkpoint:
-
-1. Locate the checkpoint in your chat history
-2. Click the checkpoint's `View Differences` button
-
-   {% image src="/docs/img/checkpoints/checkpoints-6.png" alt="View Differences button interface" width="100" /%}
-
-3. Review the differences in the comparison view:
-   - Added lines are highlighted in green
-   - Removed lines are highlighted in red
-   - Modified files are listed with detailed changes
-   - Renamed and moved files are tracked with their path changes
-   - New or deleted files are clearly marked
-
-{% image src="/docs/img/checkpoints/checkpoints-3.png" alt="View differences option for checkpoints" width="800" /%}
-
-### Restoring Checkpoints
-
-To restore a project to a previous checkpoint state:
-
-1. Locate the checkpoint in your chat history
-2. Click the checkpoint's `Restore Checkpoint` button
-   {% image src="/docs/img/checkpoints/checkpoints-7.png" alt="Restore checkpoint button interface" width="100" /%}
-3. Choose one of these restoration options:
-
-   {% image src="/docs/img/checkpoints/checkpoints-4.png" alt="Restore checkpoint option" width="300" /%}
-   - **Restore Files Only** - Reverts only workspace files to checkpoint state without modifying conversation history. Ideal for comparing alternative implementations while maintaining chat context, allowing you to seamlessly switch between different project states. This option does not require confirmation and lets you quickly switch between different implementations.
-   - **Restore Files & Task** - Reverts both workspace files AND removes all subsequent conversation messages. Use when you want to completely reset both your code and conversation back to the checkpoint's point in time. This option requires confirmation in a dialog as it cannot be undone.
-
-     {% image src="/docs/img/checkpoints/checkpoints-9.png" alt="Confirmation dialog for restoring checkpoint with files & task" width="300" /%}
-
-{% /tab %}
 {% /tabs %}
 
 ### Limitations and Considerations
@@ -180,101 +190,42 @@ To restore a project to a previous checkpoint state:
 
 ## Technical Implementation
 
-{% tabs %}
-{% tab label="VSCode" %}
+### Snapshot Architecture
 
-The new extension uses the underlying Git repository in your workspace to create snapshot commits. No shadow repository is used.
+The snapshot system consists of:
 
-{% /tab %}
-{% tab label="VSCode (Legacy)" %}
+1. **Snapshot Git Repository**: A dedicated Git repository created outside your project at `~/.local/share/kilo/snapshot/<project-id>/<worktree-hash>/`. This stores all snapshot tree objects without affecting your project's Git history. Each worktree gets its own snapshot repository, identified by a hash of the worktree path.
 
-### Checkpoint Architecture
+2. **Step-level Snapshots**: The agent runtime automatically runs `git write-tree` against your workspace before and after each agent step. The resulting tree hashes are stored alongside the conversation messages.
 
-The checkpoint system consists of:
+3. **Patch Records**: After each step, the system records which files were modified. These patch records enable targeted file-level reverts rather than full-workspace restores.
 
-1. **Shadow Git Repository**: A separate Git repository created specifically for checkpoint tracking that functions as the persistent storage mechanism for checkpoint state.
+### How Revert Works
 
-2. **Checkpoint Service**: Handles Git operations and state management through:
-   - Repository initialization
-   - Checkpoint creation and storage
-   - Diff computation
-   - State restoration
+When you click "Revert to here" on a message:
 
-3. **UI Components**: Interface elements displayed in the chat that enable interaction with checkpoints.
+1. The system collects all patch records (file change lists) from messages after the revert point
+2. A snapshot of the current workspace is taken so the operation can be undone
+3. For each changed file, the system checks out the version from the pre-change snapshot using the stored tree hash
+4. Files that were created by the agent (and didn't exist before) are deleted
+5. The session records the revert state so the UI can show the Revert Banner
 
-### Restoration Process
+When you click "Redo All" (unrevert):
 
-When restoration executes, Kilo Code:
+1. The workspace is fully restored from the snapshot taken in step 2 above using `git checkout-index`
+2. The revert state is cleared from the session
 
-- Performs a hard reset to the specified checkpoint commit
-- Copies all files from the shadow repository to your workspace
-- Updates internal checkpoint tracking state
+### Storage and Cleanup
 
-### Storage Type
+Snapshot data is stored per-project and is periodically cleaned up. A background process runs `git gc --prune=7.days` every hour, which removes unreachable snapshot objects older than 7 days. Because snapshots are stored as raw tree hashes (not refs or commits), older snapshots may be pruned by garbage collection even if a session still references them.
 
-Checkpoints are task-scoped, meaning they are specific to a single task.
+### Worktree Isolation
 
-### Diff Computation
-
-Checkpoint comparison uses Git's underlying diff capabilities to produce structured file differences:
-
-- Modified files show line-by-line changes
-- Binary files are properly detected and handled
-- Renamed and moved files are tracked correctly
-- File creation and deletion are clearly identified
-
-### File Exclusion and Ignore Patterns
-
-The checkpoint system uses intelligent file exclusion to track only relevant files:
-
-#### Built-in Exclusions
-
-The system has comprehensive built-in exclusion patterns that automatically ignore:
-
-- Build artifacts and dependency directories (`node_modules/`, `dist/`, `build/`)
-- Media files and binary assets (images, videos, audio)
-- Cache and temporary files (`.cache/`, `.tmp/`, `.bak`)
-- Configuration files with sensitive information (`.env`)
-- Large data files (archives, executables, binaries)
-- Database files and logs
-
-These patterns are written to the shadow repository's `.git/info/exclude` file during initialization.
-
-#### .gitignore Support
-
-The checkpoint system respects `.gitignore` patterns in your workspace:
-
-- Files excluded by `.gitignore` won't trigger checkpoint creation
-- Excluded files won't appear in checkpoint diffs
-- Standard Git ignore rules apply when staging file changes
-
-#### .kilocodeignore Behavior
-
-The `.kilocodeignore` file (which controls AI access to files) is separate from checkpoint tracking:
-
-- Files excluded by `.kilocodeignore` but not by `.gitignore` will still be checkpointed
-- Changes to AI-inaccessible files can still be restored through checkpoints
-
-This separation is intentional, as `.kilocodeignore` limits which files the AI can access, not which files should be tracked for version history.
-
-#### Nested Git Repositories
-
-Checkpoints do not support nested Git repositories. The working directory must be a single Git repository for checkpoints to function properly.
-
-- Nested `.git` directories are not supported and checkpoints will be disabled
-- Git submodules are not a workaround - each submodule will have its own `.git` directory, which is incompatible with checkpoint tracking
-- If you have nested repositories, consider consolidating to a single repository
-
-### Concurrency Control
-
-Operations are queued to prevent concurrent Git operations that might corrupt repository state. This ensures that rapid checkpoint operations complete safely even when requested in quick succession.
-
-{% /tab %}
-{% /tabs %}
+When using the Agent Manager with git worktrees, each worktree gets its own isolated snapshot repository. This prevents snapshot data from one worktree interfering with another while sharing underlying Git objects for storage efficiency.
 
 ## Git Installation
 
-Checkpoints require Git to be installed on your system.
+Checkpoints require Git to be installed on your system. If Git is unavailable or the workspace is not a Git repository, Kilo skips checkpoints automatically; you do not need to disable them manually.
 
 ### macOS
 
